@@ -33,9 +33,11 @@ resource "keycloak_realm" "notes-app" {
   realm   = "notes-app"
   enabled = true
 
-  # 5m (o default do Keycloak) obriga a refazer o fluxo a cada 5 minutos
-  # durante o desenvolvimento. 2h e so para o laboratorio.
-  access_token_lifespan = "2h"
+  # 5m e o default do Keycloak e e o que um deployment real usa: o refresh
+  # token do fluxo PKCE renova sem interacao, por isso o custo recai so sobre
+  # quem obtem tokens a mao. Mais curto do que isto nao sobrevive a uma corrida
+  # da suite de testes, que usa tokens humanos do principio ao fim.
+  access_token_lifespan = "5m"
 
   # A simples presenca deste bloco e que poe bruteForceProtected a true: nao
   # existe atributo para a flag. Os valores que o Keycloak ja tinha guardados
