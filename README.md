@@ -1,193 +1,140 @@
-# Notes-api
+# notes-api
 
-An OAuth 2.0 resource server exposing a notes REST API, with token validation
-and three-layer authorization against Keycloak.
+A multi-team notes management REST API where users manage personal notes within organizational teams, while an automated service (notes-exporter) performs read-only global exports. Built as an OAuth 2.0 Resource Server in Spring Boot enforcing three-layer authorization across both human (PKCE) and machine (client_credentials) identities via Keycloak JWTs.
 
-## Contents
+> **Core premise:** A valid token proves identity, not access. Full threat model and project design in [DESIGN.md](./DESIGN.md).
 
-- [The purpose](#the-purpose)
-- [The model](#the-model)
-- [Architecture](#architecture)
-- [Tech stack](#tech-stack)
-- [Running it](#running-it)
-  - [1. Infrastructure](#1-infrastructure)
-  - [2. Configure the realm](#2-configure-the-realm)
-  - [3. The application](#3-the-application)
-  - [4. Get a token](#4-get-a-token)
-- [Testing](#testing)
-- [Deliberately not done](#deliberately-not-done)
-- [Declaration of AI use](#declaration-of-ai-use)
+---
 
-## The purpose
+## 1. Security Architecture
 
-This application was built in an IAM (Identity and Access Management) context to explore the strict separation of responsibilities between an Authorization Server (Keycloak) and a Resource Server (this API). Under this model, the API does not manage users, passwords or credentials, focusing instead on storing its own resources (the notes). The identity of each record's owner is established through the sub claim in the JWT, which forces the Resource Server to accept an externally signed token and make secure access decisions about claims it neither produced nor controls.
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as Client (PKCE)
+    participant KC as Keycloak (:8080)
+    participant API as notes-api (:8090)
+    participant DB as PostgreSQL (:5433)
 
-The project's central goal is to show that security in an API goes far beyond simply validating the token, serving as a demonstration that a valid token is not synonymous with authorization. To prove it, the application implements access control structured in three distinct layers:
-
-1. Authentication: Validation of the JWT against Keycloak's JWKS endpoint (signature, iss, exp, nbf and aud), with no dependency on the local database.
-
-2. RBAC model: Extraction of roles from the realm_access.roles claim, converted into authorities that protect the endpoints at runtime.
-
-3. Authorization: The layer that mitigates IDOR vulnerabilities. It dynamically validates access to each note by cross-checking the resource ID against the sub claim and the team in the token.
-
-## The model
-
-Access control rests on three roles declared in Keycloak, two of them
-composite: app-admin inherits app-team-lead, which inherits app-user.
-
-- app-user -> Create, read, edit and delete their own notes.
-- app-team-lead -> Same permissions as a user, plus reading their team's notes.
-- app-admin -> The same, plus reading and deleting any note in the system.
-
-Every note has an owner (owner_id / the token's sub) within a team context (team_id / the teams claim). Under the Need to Know principle, context prevails over ownership: if a user moves from team A to team B, they immediately lose access to the notes they wrote in team A.
-
-To mitigate information disclosure, the API's responses are defensive. HTTP 404 Not Found is returned when the resource falls outside the user's visibility context, making it impossible to tell a restricted ID from one that does not exist. HTTP 403 Forbidden is reserved strictly for cases where the resource's existence is already known but the intended operation violates the authorization rules.
-
-## Architecture
-
-```
-  browser / Postman
-        │  1. login (authorization code + PKCE)
-        ▼
-  ┌──────────────┐                        ┌──────────────────┐
-  │   Keycloak   │◄── realm, clients, ────│    Terraform     │
-  │   :8080      │    roles, users,       │    (main.tf)     │
-  │              │    mappers             └──────────────────┘
-  │ authorization│
-  │    server    │
-  └──────┬───────┘
-         │  2. access token (JWT)
-         ▼
-  ┌──────────────┐   3. verifies the signature
-  │  notes-api   │──────► realm JWKS ─────────┐
-  │   :8090      │◄──────────────────────────-┘
-  │              │
-  │  resource    │   4. authorizes by owner/team/role
-  │   server     │
-  └──────┬───────┘
-         │  5. SQL
-         ▼
-  ┌──────────────┐
-  │  PostgreSQL  │
-  │   :5433      │
-  └──────────────┘
+    Note over KC: Provisioned via Terraform
+    User->>KC: Authorization Code + PKCE
+    KC-->>User: Access Token (JWT)
+    User->>API: Request + Bearer JWT
+    API->>API: 1. Verify JWT (cached JWKS)
+    API->>API: 2. Check RBAC roles
+    API->>DB: 3. Query scoped by sub + team_id
+    DB-->>API: Authorized data
+    API-->>User: 200 / 403 / 404
 ```
 
-The API and Keycloak operate in isolation, that is,
-Keycloak never contacts the API, and the API does not contact it on every request. It
-verifies signatures in memory, with the JWKS public keys that it fetches at startup,
-keeps in cache and fetches again when Keycloak rotates the keys.
-As a matter of good practice, all of Keycloak's infrastructure is declared and managed through Terraform, in main.tf.
 
-## Tech stack
+* **Layer 1 (Authentication):** Stateless JWT signature and claims validation (iss, exp, nbf, aud, azp) using cached JWKS keys.
 
-- Java 21, Spring Boot 4.1.1
-- Spring Security 7.1.1 (OAuth 2.0 resource server)
-- Keycloak 26.5
-- PostgreSQL 17
-- Terraform, keycloak provider 5.9.0
-- Docker
+* **Layer 2 (RBAC):** Maps Keycloak roles to Spring Security authorities at the endpoint level.
 
-Exact dependency versions are in notes-api/pom.xml and .terraform.lock.hcl.
+* **Layer 3 (Context/Ownership):** Checks JWT sub and teams claims against database records. Machine tokens carry neither claim, because their context is the azp pair.
 
-## Running it
+### Machine Identity (`client_credentials`)
 
-**Requirements:** Docker, Terraform, Java 21. Ports **8080**, **5433** and
-**8090** must be free.
+```mermaid
+sequenceDiagram
+    autonumber
+    participant SVC as notes-exporter (no user)
+    participant KC as Keycloak (:8080)
+    participant API as notes-api (:8090)
 
-### 1. Infrastructure
+    SVC->>KC: client_credentials (client_id + secret)
+    KC-->>SVC: Access Token (5 min, no refresh)
+    SVC->>API: GET /notes + Bearer JWT
+    API->>API: role app-notes-exporter AND azp = notes-exporter
+    API-->>SVC: 200 (all notes, read-only) / 403 (everything else)
+```
+
+---
+
+## 2. Threat Model & Controls (OWASP API Top 10)
+
+| Threat | Control | Implementation |
+| :--- | :--- | :--- |
+| **API1: BOLA / IDOR** | Context-scoped queries | sub and team_id validated before returning data. |
+| **API5: Broken Function Auth** | Hierarchical RBAC | Composite roles enforced via Spring Security method rules. |
+| **Resource Enumeration** | Defensive HTTP codes | Returns `404 Not Found` for out-of-context IDs and `403` only when visibility is allowed. |
+| **Token Forgery / Replay** | Strict JWT validation | PKCE for users and `client_credentials` for services |
+| **API2: Broken Authentication** | Client auth + short TTL | Secret-authenticated token request and realm-level brute-force detection. |
+| **Privilege Reuse Across Identities** | Role **and** azp | app-notes-exporter alone returns no data |
+
+---
+
+## 3. RBAC Permission Matrix
+
+| Role | Inherits | Permissions |
+| :--- | :--- | :--- |
+| `app-user` | — | CRUD on own notes within current team context. |
+| `app-team-lead` | `app-user` | Read all notes within their assigned team. |
+| `app-admin` | `app-team-lead` | Read and delete any note globally |
+| `app-notes-exporter` | — *(non-composite by design)* | Read the full listing. No writes, no single-record access. |
+
+
+*Design note: Team context overrides ownership. Moving from team-a to team-b immediately revokes access to team-a notes.*
+
+---
+
+## 4. Quick Start
+
+**Stack:** Java 21 · Spring Boot 4 · Spring Security 7 · Keycloak 26 · PostgreSQL 17 · Terraform · Docker
+
+1. **Start infrastructure** (copy `.env.example` to `.env` first):
+   ```bash
+   docker compose up -d
+   ```
+2. **Provision Keycloak realm** (copy `terraform.tfvars.example` to `terraform.tfvars` first):
+   ```bash
+   terraform init && terraform apply
+   ```
+   Creates the realm, roles, test users and all four clients.
+3. **Run API:**
+   ```bash
+   cd notes-api && ./mvnw spring-boot:run
+   ```
+
+### Test Accounts (Auth Code + PKCE via `notes-web`)
+
+| User | Team | Role |
+| :--- | :--- | :--- |
+| `maria.santos` | `team-a` | `app-user` |
+| `joao.silva` | `team-a` | `app-team-lead` |
+| `pedro.gomes` | `team-b` | `app-team-lead` |
+| `ana.pinto` | `team-b` | `app-admin` |
+
+### Service Client (no user present)
 
 ```bash
-docker compose up -d
+curl -s -d grant_type=client_credentials \
+  -d client_id=notes-exporter \
+  -d client_secret=$(terraform output -raw notes_exporter_secret) \
+  http://localhost:8080/realms/notes-app/protocol/openid-connect/token
 ```
 
-Starts Keycloak (:8080), its own database and the notes Postgres (:5433).
+---
 
-Copy .env.example and fill in the three passwords. The one for the notes Postgres is NOTES_DB_PASSWORD.
+## 5. Security Verification
 
-### 2. Configure the realm
+Test scenarios documented in `/security-tests`:
+* **IDOR Blocked:** team-b note requested by a team-a user $\rightarrow$ `404 Not Found`.
+* **Anti-Enumeration:** Requesting a hidden note vs. a deleted note returns `404 Not Found`.
+* **Least Privilege:** `PUT` by an app-admin on another user's note $\rightarrow$ `403 Forbidden`.
+* **Claim Integrity:** `POST /notes` binds owner_id and team_id from the JWT, ignoring payload values.
+* **Identity-Type Isolation:** notes-reporter, same role and a different azp $\rightarrow$ `200 []`.
+* **Breadth Without Depth:** `GET /notes/{id}` as notes-exporter $\rightarrow$ `403 Forbidden`.
+* **Read-Only Enforcement:** `POST`, `PUT` and `DELETE` as notes-exporter $\rightarrow$ `403 Forbidden`.
 
-```bash
-terraform init      # first time only
-terraform apply
-```
+---
 
-Creates in Keycloak the notes-app realm, the two clients, the roles, the teams and the
-four test users.
+## 6. Trade-offs & Scope
+* **Local Lab:** No TLS and no frontend UI, so tokens are retrieved manually.
+* **In-Code Authorization:** Policy rules live in service methods, and would be better on a centralized engine.
+* **No IdP Sync:** Deleting a user in Keycloak does not cascade to PostgreSQL records, for lack of a deprovisioning webhook.
 
-Copy terraform.tfvars.example. keycloak_admin_password must be the same as KEYCLOAK_ADMIN_PASSWORD in .env — it is the same account, used in two places.
+---
 
-### 3. The application
-
-```bash
-cd notes-api
-./mvnw spring-boot:run
-```
-
-- Check whether the application has started:
-
-```bash
-curl http://localhost:8090/actuator/health    # the only public endpoint
-```
-
-### 4. Get a token
-
-The notes-web client uses *authorization code* with PKCE and redirects to
-http://localhost:3000/callback. The *direct access grant* is deliberately
-disabled, so there is no shortcut through curl: the token is obtained through
-the flow, by hand.
-
-Test users, all with the same password (test_users_password):
-
-| User | Team | Assigned role |
-|---|---|---|
-| maria.santos | team-a | app-user |
-| joao.silva | team-a | app-team-lead |
-| pedro.gomes | team-b | app-team-lead |
-| ana.pinto | team-b | app-admin |
-
-With the token:
-
-```bash
-curl http://localhost:8090/notes -H "Authorization: Bearer $TOKEN"
-curl http://localhost:8090/me    -H "Authorization: Bearer $TOKEN"
-```
-
-/me shows the sub, the team, the token's roles and the authorities that resulted
-from them.
-
-## Testing
-
-Testing was done manually, running in Postman a matrix of requests. Beyond the
-CRUD, which was verified first, these were the requests aimed at the security
-premises:
-
-| # | Request | Verification |
-|---|---|---|
-| 1 | POST /notes as joao | the owner and the team are taken from the token, not from the request body |
-| 2 | GET /notes as joao | the listing is scoped in the query: a plain user never receives another team’s notes |
-| 3 | GET /notes/2 as joao | the IDOR itself: note 2 belongs to ana, in team-b, and a known id from another team does not come through |
-| 4 | PUT /notes/1 as ana | an admin cannot edit a note that is not theirs, which is what DESIGN.md states |
-| 5 | DELETE /notes/2 as joao | a note that is not visible answers 404 and not 403, so the denial does not reveal that it exists |
-| 6 | GET /notes/1 as joao | once ana has deleted it: a note that no longer exists answers exactly the same 404 as one that is merely invisible |
-
-## Deliberately not done
-
-- **No frontend.** Tokens are obtained by hand and requests are made with curl
-  or Postman. What the project demonstrates lives on the server side.
-- **No TLS.** Everything over local HTTP, and only because this is a lab.
-- **Authorization policy in code.** The rules live in private methods of the
-  service. With more than one entity, this would call for a policy layer or
-  query-level filters.
-- **No deprovisioning.** owner_id stores the token's sub and there is no
-  foreign key to Keycloak — nor could there be, they are separate databases.
-  If a user is deleted in the IdP, their notes stay in the
-  table, visible to app-admin and to the team's team-lead, and deletable only by app-admin. Nobody inherits them and nothing signals that the owner has gone.
-
-## Declaration of AI use
-
-This project was built with Claude Code as an assistant. The access model, the
-403/404 policy and the decisions recorded in DESIGN.md are mine; the assistant
-explained, implemented, reviewed and tested against them. I always asked it to
-explain first what was going to change and in what way, and it waited for my
-approval before implementing anything.
+*Built with Claude Code as coder. Engineering related work, such as threat model, access rules, and architectural decisions in [DESIGN.md](./DESIGN.md) are human-authored.*

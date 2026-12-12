@@ -1,61 +1,88 @@
-# Design
+# Security & Architecture Design
 
-## The application
+This document ditates the security invariants, policy evaluation flow, and architectural trade-offs behind `notes-api` (see [README.md](./README.md) for setup and usage).
 
-- A notes creation and management system.
-- Users are organized by team and, consequently, administered by an administrator.
-- Every note has an owner (owner_id) and a team scope (team_id).
+---
 
-## Roles
+## 1. System Invariants & Trust Boundaries
 
-| Role | What it can do |
-|---|---|
-| app-user | create, read, edit and delete their own notes |
-| app-team-lead | the same, plus reading their team's notes |
-| app-admin | the same, plus reading and deleting any note |
+1. **Identity lives exclusively in the IdP:** Human users are identified by the JWT sub claim, whereas machine clients are audited by azp.
 
-The app- prefix distinguishes this application's roles from the ones Keycloak
-creates by default in every realm (offline_access, uma_authorization,
-default-roles-*).
+2. **Payloads are untrusted for identity and scope:** owner_id and team_id are derived strictly from verified JWT claims rather than request bodies.
 
-## Design notes
+3. **A user belongs to exactly one team:** The teams claim is single-valued and team_id is a scalar column.
 
-### 1. Access follows context, not rank
+4. **Stateless verification:** Trust is anchored to cryptographic signature verification against cached JWKS public keys.
 
-An app-team-lead of team A cannot see a note belonging to team B. Access to
-information is not determined by position or hierarchy, but by the context in
-which that information is used. The note belongs to team B, so team A's lead
-does not need it to do their job.
+---
 
-*(Need to Know and data segregation.)*
+## 2. Policy Evaluation Pipeline
 
-### 2. Changing team removes access to what was left behind
+```text
+Request + Bearer JWT
+  │
+  ├─► [1. Authentication] Valid signature (JWKS) + claims (iss, exp, nbf, aud) + azp in allowlist?
+  │     └─ NO ──► 401 Unauthorized
+  │
+  ├─► [2. Endpoint RBAC] Does token hold required app-* role for HTTP method/route?
+  │     └─ NO ──► 403 Forbidden (single-record routes require app-user, held by no machine client)
+  │
+  ├─► [3. Identity Type] Is this a machine client (role app-notes-exporter AND azp = notes-exporter)?
+  │     ├─ YES ──► Return unscoped global read (breadth without depth: the listing only)
+  │     └─ NO ──► Continue to record-level evaluation
+  │
+  └─► [4. Record-Level Authorization] Does note match (team_id == token.teams) AND role/ownership rules?
+        ├─ Out of team/visibility scope ──► 404 Not Found
+        ├─ Visible, but action forbidden (e.g., admin PUT) ──► 403 Forbidden
+        └─ Authorized ──► 200 OK
+```
 
-If someone moves from team A to team B, they lose access to the notes they
-wrote in the previous team.
+---
 
-- An ownership check is no longer enough on its own: the queries have to decide
-  on the ownerId **and** the current team.
-- Access is computed from the current team, not granted and stored, so when
-  someone changes team, the old access disappears by itself.
+## 3. Architecture Decision Records (ADRs)
 
-Note: I chose scope (she no longer belongs to team A) over ownership (she gets
-to see it).
+### ADR-01: Team Context Overrides Ownership (*Need-to-Know*)
+* **Decision:** Note access is dynamically computed from the user's current teams claim.
 
-### 3. RBAC alone does not reach far enough
+* **Rejected Alternative:** Granting permanent access rights to owner_id.
 
-Pure RBAC answers *"may this person use this operation?"* and not *"over this
-record?"*. That is why the per-record check lives in the service, and not only
-in @PreAuthorize.
+* **Rationale:** Dynamic claim evaluation revokes stale access automatically upon IdP group changes without requiring database updates.
 
-### 4. Users do not live in the database
+### ADR-02: Dual-Claim Binding (`Role` + `azp`) for Machine Identities
+* **Decision:** Global read access requires passing an authentication-time azp allowlist and an authorization-time pairing of the non-composite app-notes-exporter role with azp = notes-exporter.
 
-They live in Keycloak. owner_id stores the token's sub.
+* **Rejected Alternative:** Relying solely on RBAC role assignment (`hasRole('app-notes-exporter')`).
 
-## Deferred decisions
+* **Rationale:** Requiring the azp claim forces misconfigured clients holding the same role to fall through to the user-scoped query and return an empty set (`200 []`).
 
-1. **Consistency as an application rule** — an endpoint that returns 403 where
-   the others return 404 is an oracle in itself. The rule has to live in a
-   single place, not in every controller.
-2. **Centralized authorization** — the decision lives today in a private method
-   of the service. With three entities it is repeated three times, and diverges.
+### ADR-03: Defensive HTTP Status Codes (`404` vs. `403`)
+* **Decision:** Out-of-scope records return `404 Not Found`, reserving `403 Forbidden` strictly for prohibited operations on already visible resources.
+
+* **Rejected Alternative:** Returning `403 Forbidden` for all authorization failures.
+
+* **Rationale:** Returning `404` eliminates enumeration oracles by making unauthorized records indistinguishable from non-existent ones.
+
+### ADR-04: Service-Layer Data Filtering Over Annotation-Only RBAC
+* **Decision:** `@PreAuthorize` restricts endpoint operations while database queries and service methods enforce record ownership and team scope.
+
+* **Rejected Alternative:** Relying solely on Spring Security route and method annotations.
+
+* **Rationale:** Record-level authorization must be coupled to the query layer because pure RBAC cannot evaluate dynamic data ownership to prevent IDOR.
+
+---
+
+## 4. Known Failure Modes & Attack Surface
+
+* **JWKS Key Rotation Window:** Cached JWKS keys leave a brief window where revoked signing keys remain trusted until the cache refreshes.
+
+* **Orphaned Records on Deprovisioning:** Deleting a user in Keycloak leaves their notes in PostgreSQL under the team's app-team-lead and app-admin visibility due to the lack of cross-system foreign keys.
+
+* **Transport Layer Exposure:** Local execution runs over plain HTTP, leaving bearer tokens vulnerable to interception outside `localhost`.
+
+---
+
+## 5. Production Evolution Path
+
+1. **Externalize Policy Engine:** Extract authorization rules from private service methods into a centralized engine to prevent rule duplication across entities.
+
+2. **Token Hardening:** Enforce TLS, adopt sender-constrained tokens (DPoP or mTLS), and configure short-lived JWKS cache TTLs.
