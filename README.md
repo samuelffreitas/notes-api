@@ -2,7 +2,7 @@
 
 A multi-team notes management REST API where users manage personal notes within organizational teams, while an automated service (notes-exporter) performs read-only global exports. Built as an OAuth 2.0 Resource Server in Spring Boot enforcing three-layer authorization across both human (PKCE) and machine (client_credentials) identities via Keycloak JWTs.
 
-> **Core premise:** A valid token proves identity, not access. Full threat model and project design in [DESIGN.md](./DESIGN.md).
+> **Core premise:** A valid token proves identity, not access. Design rationale and architecture decisions in [DESIGN.md](./DESIGN.md).
 
 ---
 
@@ -52,7 +52,7 @@ sequenceDiagram
 
 ---
 
-## 2. Threat Model & Controls (OWASP API Top 10)
+## 2. Security Controls (OWASP API Top 10 Mapping)
 
 | Threat | Control | Implementation |
 | :--- | :--- | :--- |
@@ -137,4 +137,4 @@ Test scenarios documented in `/security-tests`:
 
 ---
 
-*Built with Claude Code as coder. Engineering related work, such as threat model, access rules, and architectural decisions in [DESIGN.md](./DESIGN.md) are human-authored.*
+*Built with Claude Code as coder. Engineering related work, such as security invariants, access rules, and architectural decisions in [DESIGN.md](./DESIGN.md) are human-authored.*
